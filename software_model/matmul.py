@@ -71,7 +71,9 @@ class BatchedMatmul(Operator):
             * self.M
             * self.N
             * self.data_type.word_size
-            / pcb_module.io_module.bandwidth
+            / pcb_module.compute_module.matmul_io_bandwidth(
+                pcb_module.io_module.bandwidth
+            )
         )
         self.latency = min(matmul_latency1, matmul_latency2)
         return self.latency
@@ -156,8 +158,10 @@ class Matmul(Operator):
             self.flop_count / pcb_module.compute_module.total_systolic_array_flops,
             self.io_count
             / min(
-                pcb_module.io_module.bandwidth,
-                pcb_module.compute_module.l2_bandwidth_per_cycle
+                pcb_module.compute_module.matmul_io_bandwidth(
+                    pcb_module.io_module.bandwidth
+                ),
+                pcb_module.compute_module.matmul_l2_bandwidth_per_cycle
                 * pcb_module.compute_module.clock_freq,
             ),
         )
@@ -318,13 +322,13 @@ class Matmul(Operator):
                         )
                         if (
                             working_set_size
-                            > pcb_module.compute_module.l2_size
+                            > pcb_module.compute_module.matmul_l2_size
                             // self.data_type.word_size
                         ):
                             continue
                         elif (
                             working_set_size
-                            <= pcb_module.compute_module.l2_size
+                            <= pcb_module.compute_module.matmul_l2_size
                             // self.data_type.word_size
                             // 2
                         ):
@@ -341,7 +345,7 @@ class Matmul(Operator):
                                         l1_tile_M * l1_tile_N
                                         + l1_tile_N * l1_tile_K
                                         + l1_tile_M * l1_tile_K
-                                        > pcb_module.compute_module.core.SRAM_size
+                                        > pcb_module.compute_module.matmul_l1_size
                                         // self.data_type.word_size
                                         // 2
                                     ):
@@ -406,7 +410,7 @@ class Matmul(Operator):
                     
                 ]:
                     l2_tile_K_max = (
-                        pcb_module.compute_module.l2_size
+                        pcb_module.compute_module.matmul_l2_size
                         // self.data_type.word_size
                         // 2
                         - l2_tile_M * l2_tile_N
@@ -423,12 +427,12 @@ class Matmul(Operator):
                     )
                     if (
                         working_set_size
-                        > pcb_module.compute_module.l2_size // self.data_type.word_size
+                        > pcb_module.compute_module.matmul_l2_size // self.data_type.word_size
                     ):
                         continue
                     elif (
                         working_set_size
-                        <= pcb_module.compute_module.l2_size
+                        <= pcb_module.compute_module.matmul_l2_size
                         // self.data_type.word_size
                         // 2
                     ):
@@ -444,7 +448,7 @@ class Matmul(Operator):
                         #     continue
                         l1_tile_N = l1_tile_M
                         l1_tile_K_max = (
-                            pcb_module.compute_module.core.SRAM_size
+                            pcb_module.compute_module.matmul_l1_size
                             // self.data_type.word_size
                             // 2
                             - l1_tile_M * l1_tile_N
@@ -459,7 +463,7 @@ class Matmul(Operator):
                             l1_tile_M * l1_tile_N
                             + l1_tile_N * l1_tile_K
                             + l1_tile_M * l1_tile_K
-                            > pcb_module.compute_module.core.SRAM_size
+                            > pcb_module.compute_module.matmul_l1_size
                             // self.data_type.word_size
                             // 2
                         ):
@@ -526,13 +530,13 @@ class Matmul(Operator):
                         )
                         if (
                             working_set_size
-                            > pcb_module.compute_module.l2_size
+                            > pcb_module.compute_module.matmul_l2_size
                             // self.data_type.word_size
                         ):
                             continue
                         elif (
                             working_set_size
-                            <= pcb_module.compute_module.l2_size
+                            <= pcb_module.compute_module.matmul_l2_size
                             // self.data_type.word_size
                             // 2
                         ):
@@ -550,7 +554,7 @@ class Matmul(Operator):
                                     l1_tile_M * l1_tile_N
                                     + l1_tile_N * l1_tile_K
                                     + l1_tile_M * l1_tile_K
-                                    > pcb_module.compute_module.core.SRAM_size
+                                    > pcb_module.compute_module.matmul_l1_size
                                     // self.data_type.word_size
                                     // 2
                                 ):
@@ -616,7 +620,7 @@ class Matmul(Operator):
                     if l1_tile_N <= 0:
                         continue
                     l1_tile_K_max = (
-                        pcb_module.compute_module.core.SRAM_size
+                        pcb_module.compute_module.matmul_l1_size
                         // self.data_type.word_size
                         // 2
                         - l1_tile_M * l1_tile_N
@@ -684,7 +688,7 @@ class Matmul(Operator):
                     if l1_tile_N <= 0:
                         continue
                     l1_tile_K_max = (
-                        pcb_module.compute_module.core.SRAM_size
+                        pcb_module.compute_module.matmul_l1_size
                         // self.data_type.word_size
                         // 2
                         - l1_tile_M * l1_tile_N
@@ -725,6 +729,86 @@ class Matmul(Operator):
                         )
                         # end=time.time()
                         # print(f'simulation time: {end-start}')
+                        if cycle_count < min_cycle_count:
+                            min_cycle_count = cycle_count
+                            best_mapping = mapping
+        elif compile_mode == "heuristic-SPM":
+            # spm_per_tu hierarchy (mx): the whole matrix resides at the
+            # "L2" level (=HBM); only L1 tiles within the private SPM and the
+            # L0 split across the TU's tensor engines are searched
+            l2_tile_M = self.computational_graph.M
+            l2_tile_N = self.computational_graph.N
+            l2_tile_K = self.computational_graph.K
+
+            is_l2_double_buffering = True
+            for l1_tile_M in [
+                l2_tile_M,
+                32,
+                64,
+                128,
+                256,
+                512,
+                1024,
+                2048,
+                4096,
+                8192,
+            ]:
+                if l1_tile_M > l2_tile_M * 2:
+                    continue
+                for l1_tile_N in [
+                    l1_tile_M // 2,
+                    l1_tile_M,
+                    l1_tile_M * 2,
+                    l1_tile_M * 8,
+                    l1_tile_M * 16,
+                    l1_tile_M * 64,
+                    l1_tile_M * 128,
+                    l1_tile_M * 256,
+                ]:
+                    if l1_tile_N > l2_tile_N:
+                        continue
+                    if l1_tile_N <= 0:
+                        continue
+                    l1_tile_K_max = (
+                        pcb_module.compute_module.matmul_l1_size
+                        // self.data_type.word_size
+                        // 2
+                        - l1_tile_M * l1_tile_N
+                    ) // (l1_tile_M + l1_tile_N)
+                    if l1_tile_K_max < 1:
+                        continue
+                    l1_tile_K = min(l1_tile_K_max, l2_tile_K)
+                    l1_tile_K = floor(log2(l1_tile_K))
+                    l1_tile_K = 2**l1_tile_K
+
+                    l2_loop_order = "knm"
+                    l1_loop_order = "knm"
+                    for (
+                        l0_M_tiling_factor,
+                        l0_N_tiling_factor,
+                        l0_K_tiling_factor,
+                    ) in self.find_permutations(
+                        pcb_module.compute_module.core.systolic_array_count
+                    ):
+                        mapping = self.Mapping(
+                            l2_tile_M,
+                            l2_tile_N,
+                            l2_tile_K,
+                            is_l2_double_buffering,
+                            l1_tile_M,
+                            l1_tile_N,
+                            l1_tile_K,
+                            l2_loop_order,
+                            l1_loop_order,
+                            l0_M_tiling_factor,
+                            l0_N_tiling_factor,
+                            l0_K_tiling_factor,
+                        )
+                        cycle_count = self.simulate(
+                            self.computational_graph,
+                            mapping,
+                            pcb_module,
+                        )
                         if cycle_count < min_cycle_count:
                             min_cycle_count = cycle_count
                             best_mapping = mapping
@@ -791,12 +875,12 @@ class Matmul(Operator):
         if mapping.is_l2_double_buffering:
             assert (
                 l2_tile_M * l2_tile_N + l2_tile_N * l2_tile_K + l2_tile_M * l2_tile_K
-                <= pcb_module.compute_module.l2_size // self.data_type.word_size // 2
+                <= pcb_module.compute_module.matmul_l2_size // self.data_type.word_size // 2
             )
         else:
             assert (
                 l2_tile_M * l2_tile_N + l2_tile_N * l2_tile_K + l2_tile_M * l2_tile_K
-                <= pcb_module.compute_module.l2_size // self.data_type.word_size
+                <= pcb_module.compute_module.matmul_l2_size // self.data_type.word_size
             )
 
         M_l2_t = M // l2_tile_M
@@ -990,7 +1074,7 @@ class Matmul(Operator):
                 M
                 * N
                 * data_type.word_size
-                / pcb_module.compute_module.l2_bandwidth_per_cycle
+                / pcb_module.compute_module.reduction_bandwidth_per_cycle
             )
             self.K_reduction_io_count = 2 * M * N * data_type.word_size
             self.M_K_io_cycle_count = self.simulate_l2_tile_io_cycle_count(
@@ -1014,7 +1098,7 @@ class Matmul(Operator):
                 * N
                 * data_type.word_size
                 / (
-                    chiplet_module.io_module.bandwidth
+                    chiplet_module.compute_module.matmul_io_bandwidth(chiplet_module.io_module.bandwidth)
                     / chiplet_module.compute_module.clock_freq
                 )
             )
@@ -1257,12 +1341,12 @@ class Matmul(Operator):
                 current_batch_read_cycle_count = ceil(
                     current_batch_read_count
                     * chiplet_module.compute_module.core.systolic_array.input_word_size
-                    / chiplet_module.compute_module.l2_bandwidth_per_cycle
+                    / chiplet_module.compute_module.matmul_l2_bandwidth_per_cycle
                 )
                 prvious_batch_write_cycle_count = ceil(
                     previous_batch_M_N_write_count
                     * chiplet_module.compute_module.core.systolic_array.output_word_size
-                    / chiplet_module.compute_module.l2_bandwidth_per_cycle
+                    / chiplet_module.compute_module.matmul_l2_bandwidth_per_cycle
                 )
 
                 total_cycle_count += (
@@ -1285,7 +1369,7 @@ class Matmul(Operator):
             total_cycle_count += previous_batch_compute_cycle_count + ceil(
                 np.sum(previous_batch_Write_M_N * M_N_tile_size)
                 * data_type.word_size
-                / chiplet_module.compute_module.l2_bandwidth_per_cycle
+                / chiplet_module.compute_module.matmul_l2_bandwidth_per_cycle
             )
 
             return total_cycle_count
@@ -1321,7 +1405,7 @@ class Matmul(Operator):
         ):
             assert (
                 M * K + K * N + M * N
-                <= chiplet_module.compute_module.core.SRAM_size
+                <= chiplet_module.compute_module.matmul_l1_size
                 // data_type.word_size
                 // 2
             )

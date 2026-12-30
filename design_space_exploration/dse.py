@@ -52,29 +52,71 @@ def template_to_system(arch_specs):
         int(re.search(r"(\d+)", systolic_array_specs["data_type"]).group(1)) // 8,
     )
     # core
-    core = Core(
-        vector_unit,
-        systolic_array,
-        sublane_count,
-        core_specs["SRAM_KB"] * 1024,
-    )
-    # compute module
-    compute_module = ComputeModule(
-        core,
-        compute_chiplet_specs["core_count"] * device_specs["compute_chiplet_count"],
-        device_specs["frequency_Hz"],
-        io_specs["global_buffer_MB"] * 1024 * 1024,
-        io_specs["global_buffer_bandwidth_per_cycle_byte"],
-        overhead_dict["A100"],
-    )
-    # io module
-    io_module = IOModule(
+    hbm_bandwidth = (
         io_specs["memory_channel_active_count"]
         * io_specs["pin_count_per_channel"]
         * io_specs["bandwidth_per_pin_bit"]
-        // 8,
-        1e-6,
+        // 8
     )
+    overhead = overhead_dict[device_specs.get("overhead_profile", "A100")]
+    core_count = compute_chiplet_specs["core_count"] * device_specs["compute_chiplet_count"]
+    if arch_specs.get("memory_hierarchy") == "spm_per_tu":
+        # mx split memory paths:
+        #  - systolic array: HBM -> private SPM -> tensor engines (2 levels);
+        #    modeled with sa_* knobs: L2 level = HBM residency (unconstrained),
+        #    L1 level = private SPM, batch-read bandwidth = HBM, io = inf.
+        #  - vector unit: original local buffer -> global buffer -> HBM path,
+        #    keeping the original io / l2 / SRAM knobs untouched.
+        core = Core(
+            vector_unit,
+            systolic_array,
+            sublane_count,
+            core_specs["SRAM_KB"] * 1024,
+        )
+        # SPM port accounting: every operand byte crosses the SPM port twice
+        # (DMA write + tensor-engine read); half-duplex ports serialize the
+        # two, so the aggregate accounting bandwidth is port_bw * TU / 2.
+        spm_port_bw = device_specs.get("spm_bandwidth_per_cycle_byte")
+        if spm_port_bw is not None:
+            sa_l2_bw = (
+                spm_port_bw
+                * core_count
+                / (2 if device_specs.get("spm_half_duplex", False) else 1)
+            )
+        else:
+            sa_l2_bw = hbm_bandwidth / device_specs["frequency_Hz"]
+        compute_module = ComputeModule(
+            core,
+            core_count,
+            device_specs["frequency_Hz"],
+            io_specs["global_buffer_MB"] * 1024 * 1024,
+            io_specs["global_buffer_bandwidth_per_cycle_byte"],
+            overhead,
+            device_specs.get("reduction_bandwidth_per_cycle_byte"),
+            sa_l2_size=device_specs["memory"]["total_capacity_GB"] * 1024**3,
+            sa_l1_size=core_specs.get("spm_KB", 16384) * 1024,
+            sa_l2_bandwidth_per_cycle=sa_l2_bw,
+            sa_io_bandwidth=float("inf"),
+        )
+        io_module = IOModule(hbm_bandwidth, 1e-6)
+    else:
+        core = Core(
+            vector_unit,
+            systolic_array,
+            sublane_count,
+            core_specs["SRAM_KB"] * 1024,
+        )
+        # compute module
+        compute_module = ComputeModule(
+            core,
+            core_count,
+            device_specs["frequency_Hz"],
+            io_specs["global_buffer_MB"] * 1024 * 1024,
+            io_specs["global_buffer_bandwidth_per_cycle_byte"],
+            overhead,
+        )
+        # io module
+        io_module = IOModule(hbm_bandwidth, 1e-6)
     # memory module
     memory_module = MemoryModule(
         device_specs["memory"]["total_capacity_GB"] * 1024 * 1024 * 1024

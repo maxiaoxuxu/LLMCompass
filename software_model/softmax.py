@@ -263,7 +263,7 @@ class Softmax(Operator):
                 * N
                 * data_type.word_size
                 * 2
-                / (pcb_module.compute_module.l2_bandwidth_per_cycle/pcb_module.compute_module.core_count)
+                / (pcb_module.compute_module.reduction_bandwidth_per_cycle/pcb_module.compute_module.core_count)
             )
 
         def simulate_l1_tile_io_cycle_count(

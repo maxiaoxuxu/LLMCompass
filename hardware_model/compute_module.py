@@ -112,6 +112,8 @@ overhead_dict = {
     "A100": Overhead(2.1e-5, 1.2e-5, 4.5e-5, 4.5e-5),
     "TPUv3": Overhead(11e-5, 30e-5, 14e-5, 10e-5),
     "MI210": Overhead(3.4e-5, 2.2e-5, 2.8e-5, 2.1e-5),
+    # placeholder borrowed from A100, calibrate against mx silicon/RTL data
+    "mx": Overhead(2.1e-5, 1.2e-5, 4.5e-5, 4.5e-5),
 }
 
 
@@ -124,12 +126,32 @@ class ComputeModule:
         l2_size,
         l2_bandwidth_per_cycle,
         overhead: Overhead = overhead_dict["A100"],
+        reduction_bandwidth_per_cycle: float = None,
+        sa_l2_size: int = None,
+        sa_l1_size: int = None,
+        sa_l2_bandwidth_per_cycle: float = None,
+        sa_io_bandwidth: float = None,
     ):
         self.core = core
         self.core_count = core_count
         self.clock_freq = clock_freq
         self.l2_size = int(l2_size)  # Byte
         self.l2_bandwidth_per_cycle = l2_bandwidth_per_cycle  # Byte/clock
+        # bandwidth for on-chip partial-sum reduction (stays in SPM/accumulator
+        # for scratchpad architectures like mx); defaults to L2 bandwidth
+        self.reduction_bandwidth_per_cycle = (
+            l2_bandwidth_per_cycle
+            if reduction_bandwidth_per_cycle is None
+            else reduction_bandwidth_per_cycle
+        )
+        # per-engine memory path overrides for split-path architectures
+        # (mx: systolic array fed via private SPM from HBM, while the
+        # vector unit keeps the original local->global->HBM path); None means
+        # the systolic-array path shares the vector-unit hierarchy knobs
+        self.sa_l2_size = sa_l2_size
+        self.sa_l1_size = sa_l1_size
+        self.sa_l2_bandwidth_per_cycle = sa_l2_bandwidth_per_cycle
+        self.sa_io_bandwidth = sa_io_bandwidth
         self.total_vector_flops_per_cycle = (
             core.vector_unit.total_vector_flops_per_cycle * core_count
         )
@@ -144,6 +166,25 @@ class ComputeModule:
             * clock_freq
         )
         self.overhead = overhead
+
+    @property
+    def matmul_l2_size(self):
+        return self.l2_size if self.sa_l2_size is None else self.sa_l2_size
+
+    @property
+    def matmul_l1_size(self):
+        return self.core.SRAM_size if self.sa_l1_size is None else self.sa_l1_size
+
+    @property
+    def matmul_l2_bandwidth_per_cycle(self):
+        return (
+            self.l2_bandwidth_per_cycle
+            if self.sa_l2_bandwidth_per_cycle is None
+            else self.sa_l2_bandwidth_per_cycle
+        )
+
+    def matmul_io_bandwidth(self, fallback):
+        return fallback if self.sa_io_bandwidth is None else self.sa_io_bandwidth
 
 
 compute_module_dict = {
